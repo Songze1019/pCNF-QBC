@@ -1,0 +1,33 @@
+pool_xyz: /absolute/path/to/pool.xyz
+workdir: /absolute/path/to/new_cnf_run
+output_xyz: /absolute/path/to/new_cnf_run/selected_pbe128.xyz
+expected_pool_sha256: null  
+label_source: VASP
+initial_size: 1
+target_size: 128             # Includes the initial random point.
+seed: 42
+
+vasp:
+  incar: /absolute/path/to/INCAR
+  kpoints: /absolute/path/to/KPOINTS
+  potcar: /absolute/path/to/POTCAR
+  module: vasp/6.5.1-nvhpc25.7-ompi5.0.10
+  binary: vasp_gam
+  dipol_mode: geometry_center # For periodic bulk use an appropriate INCAR and incar mode.
+
+cnf:
+  pbc: false                 # true for fully periodic systems; must match every frame.
+  num_elements: 83            # Must cover the largest atomic number in the pool.
+  loss_type: mse
+  epochs: 50
+  steps: 200
+  probes: 1
+  seed: 42
+  batch_size: 128
+  eval_batch_size: 128
+  cutoff_mode: smooth
+  allow_legacy_cutoff: false  # To retain old behavior, set legacy above and true here.
+
+slurm:
+  job_name: cnf-vasp128
+  main_time: 2-00:00:00

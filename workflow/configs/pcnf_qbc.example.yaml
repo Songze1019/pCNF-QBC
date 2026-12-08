@@ -1,0 +1,55 @@
+# Copy this file for a new system. Progressive CNF-QBC (pCNF-QBC): the CNF density gate keeps the
+# f(N) = f_min ** (1 - w(N)) highest-NLL fraction of the remaining pool, w(N) rising 0 -> 1 on a
+# cosine ramp in log N between n_on and n_off (N = labeled configurations before the round).
+# At w = 0 the gate keeps the fraction f_min. At w = 1 the committee ranks the whole remaining pool.
+pool_xyz: /absolute/path/to/pool.xyz
+workdir: /absolute/path/to/new_pcnf_qbc_run
+output_xyz: /absolute/path/to/new_pcnf_qbc_run/selected.xyz
+expected_pool_sha256: null
+label_source: VASP
+initial_size: 1
+target_size: 128             # Includes the initial random point.
+seed: 42
+uncertainty_metric: force_std_p95
+
+schedule:
+  kind: cosine_log
+  f_min: 0.05                # Gate fraction while w = 0.
+  n_on: 64                   # w = 0 up to here (system specific; set from a recall diagnostic).
+  n_off: 256                 # w = 1 from here: whole remaining pool, no CNF.
+
+vasp:
+  incar: /absolute/path/to/INCAR
+  kpoints: /absolute/path/to/KPOINTS
+  potcar: /absolute/path/to/POTCAR
+  module: vasp/6.5.1-nvhpc25.7-ompi5.0.10
+  binary: vasp_gam
+  dipol_mode: geometry_center
+
+cnf:
+  pbc: false                 # true for fully periodic systems; must match every frame.
+  num_elements: 83           # Must cover the largest atomic number in the pool.
+  loss_type: mse
+  epochs: 50
+  steps: 200
+  probes: 1
+  seed: 42
+  batch_size: 128
+  eval_batch_size: 128
+  cutoff_mode: smooth
+  allow_legacy_cutoff: false
+
+mace:
+  init_mode: finetune        # Each committee member starts from the foundation model.
+  foundation_model: /home/huosongze/.mace/mace-omat-0-small.model
+  seeds: [0, 1, 2, 3]
+  epochs: 50
+  batch_size: 4
+  eval_batch_size: 32
+  lr: 0.0001
+  enable_cueq: false
+
+slurm:
+  job_name: pcnf-qbc
+  main_time: 2-00:00:00
+  committee_time: 03:00:00   # Late rounds score the whole remaining pool.
