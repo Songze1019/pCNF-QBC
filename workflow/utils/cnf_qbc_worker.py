@@ -16,7 +16,8 @@ if str(REPO) not in sys.path:
     sys.path.insert(0, str(REPO))
 
 from workflow.utils.cnf_qbc_common import (
-    atomic_json, atomic_npz, cpu_groups, load_npz, nll_batch_starts, read_json, sha256, slot_batches, thread_env,
+    atomic_json, atomic_npz, bootstrap_positions, committee_source, cpu_groups, foundation_source, load_npz,
+    nll_batch_starts, read_json, sha256, slot_batches, thread_env,
 )
 from workflow.utils.cnf_qbc_slurm import announce_job
 from workflow.utils.cnf_qbc_vasp import verify_training_labels
@@ -71,12 +72,28 @@ def flow_batch(pool, indices, pbc):
     return Batch.from_data_list(samples)
 
 
+def previous_cnf(round_dir):
+    """The previous round's trained CNF, whose parameters this round continues from (None in round 1)."""
+    number = int(round_dir.name)
+    if number <= 1:
+        return None
+    previous = round_dir.parent / f"{number - 1:04d}"
+    for name in ("cnf_train.json", "cnf.json"):
+        if (previous / name).is_file():
+            record = read_json(previous / name)
+            if sha256(record["checkpoint"]) != record["checkpoint_sha256"]:
+                raise ValueError(f"The CNF checkpoint of round {number - 1} changed")
+            return {"checkpoint": record["checkpoint"], "sha256": record["checkpoint_sha256"]}
+    raise FileNotFoundError(f"Round {number - 1} has no trained CNF to continue from")
+
+
 def _train_cnf(round_dir, config):
-    """Train this round's CNF, or reuse a fully trained checkpoint: (checkpoint, seconds, reused)."""
+    """Train this round's CNF, or reuse a fully trained checkpoint: (checkpoint, seconds, reused, init)."""
     import torch
     from src.train import DEFAULT_CONFIG, run_training
 
     settings = config["cnf"]
+    init = previous_cnf(round_dir) if settings["warm_start"] else None
     train_size = len(read_json(round_dir / "round.json")["selected_before"])
     train_config = {
         **DEFAULT_CONFIG,
@@ -87,23 +104,27 @@ def _train_cnf(round_dir, config):
         "checkpoint_every_n_epochs": settings["epochs"], "print_every_n_epochs": settings["epochs"],
         "nll_every_n_epochs": 0, "sample_every_n_epochs": 0,
         "enable_progress_bar": False, "log_every_n_steps": 100,
+        "init_checkpoint": init["checkpoint"] if init else None,
     }
     started = time.monotonic()
-    # If a prior evaluation was interrupted, reuse only a fully trained checkpoint.
+    # If a prior evaluation was interrupted, reuse only a fully trained checkpoint
+    # that started from the same parameters.
     checkpoint = None
     for path in sorted((round_dir / "cnf").glob("*/checkpoints/last.ckpt"), reverse=True):
         try:
-            if torch.load(path, map_location="cpu", weights_only=False)["epoch"] == settings["epochs"] - 1:
+            if (torch.load(path, map_location="cpu", weights_only=False)["epoch"] == settings["epochs"] - 1
+                    and read_json(path.parents[1] / "config.json").get("init_checkpoint")
+                    == train_config["init_checkpoint"]):
                 checkpoint = path
                 break
-        except (EOFError, RuntimeError, KeyError):
+        except (EOFError, RuntimeError, KeyError, OSError, ValueError):
             continue
     reused = checkpoint is not None
     if checkpoint is None:
         checkpoint = run_training(train_config) / "checkpoints/last.ckpt"
     if torch.load(checkpoint, map_location="cpu", weights_only=False)["epoch"] != settings["epochs"] - 1:
         raise RuntimeError("CNF did not finish the requested epochs")
-    return checkpoint, time.monotonic() - started, reused
+    return checkpoint, time.monotonic() - started, reused, init
 
 
 def cnf(round_dir, config, evaluate=True):
@@ -128,14 +149,14 @@ def cnf(round_dir, config, evaluate=True):
             if sha256(record["checkpoint"]) != record["checkpoint_sha256"]:
                 raise ValueError("Changed CNF checkpoint")
             return
-        checkpoint, train_seconds, reused = _train_cnf(round_dir, config)
+        checkpoint, train_seconds, reused, init = _train_cnf(round_dir, config)
         atomic_json(train_path, {
             "checkpoint": str(checkpoint), "checkpoint_sha256": sha256(checkpoint), "epochs": settings["epochs"],
-            "train_seconds": train_seconds, "training_reused": reused,
+            "initialized_from": init, "train_seconds": train_seconds, "training_reused": reused,
             "cpu_affinity": sorted(os.sched_getaffinity(0)), "torch_threads": torch.get_num_threads(),
         })
         return
-    checkpoint, train_seconds, reused = _train_cnf(round_dir, config)
+    checkpoint, train_seconds, reused, init = _train_cnf(round_dir, config)
     gc.collect()
     torch.cuda.empty_cache()
     pool = load_npz(Path(config["workdir"]) / "pool.npz")
@@ -164,7 +185,7 @@ def cnf(round_dir, config, evaluate=True):
     atomic_npz(round_dir / "nll.npz", nll=np.concatenate(values), pool_index=np.arange(size))
     atomic_json(result_path, {
         "checkpoint": str(checkpoint), "checkpoint_sha256": sha256(checkpoint),
-        "cutoff_mode": model.cutoff_mode,
+        "cutoff_mode": model.cutoff_mode, "initialized_from": init,
         "epochs": settings["epochs"], "train_seconds": train_seconds,
         "training_reused": reused, "evaluation_seconds": elapsed,
         "nll_sha256": sha256(round_dir / "nll.npz"),
@@ -307,35 +328,143 @@ def parameter_hash(model, readout):
     return digest.hexdigest()
 
 
-def mace_arguments(round_dir, config, seed, train_size):
+def finetune_arguments(config, root, *, name, seed, train_file, epochs, batch_size, source):
+    """MACE settings shared by the committee members and the final potential."""
     settings = config["mace"]
-    root = round_dir / "mace" / f"seed_{seed}"
-    batch_size = min(train_size, settings["batch_size"])
+    stress = settings["stress_weight"] > 0
+    elements = read_json(Path(config["workdir"]) / "pool.json")["atomic_numbers"]
     values = {
-        "name": "committee", "seed": seed, "work_dir": root,
+        "name": name, "seed": seed, "work_dir": root,
         "log_dir": root / "logs", "model_dir": root / "models",
         "checkpoints_dir": root / "checkpoints", "results_dir": root / "results",
-        "downloads_dir": root / "downloads", "train_file": round_dir / "train.xyz",
-        # Training-set monitoring ONLY: no unselected labels and no holdout from one frame.
-        "valid_file": round_dir / "train.xyz", "batch_size": batch_size,
-        "valid_batch_size": batch_size, "max_num_epochs": settings["epochs"],
-        "eval_interval": max(1, settings["epochs"] - 1), "patience": settings["epochs"] + 1,
-        "scheduler_patience": 5, "lr": settings["lr"], "E0s": e0s_argument(settings.get("e0s", "average")),
-        "energy_key": "REF_energy", "forces_key": "REF_forces", "loss": "weighted",
+        "downloads_dir": root / "downloads", "train_file": train_file,
+        "batch_size": batch_size, "valid_batch_size": batch_size, "max_num_epochs": epochs,
+        "scheduler_patience": 5, "lr": settings["lr"], "E0s": e0s_argument(settings["e0s"]),
+        # Every element of the pool, so a bootstrap sample cannot change the element table.
+        "atomic_numbers": "[" + ",".join(str(int(z)) for z in elements) + "]",
+        "energy_key": "REF_energy", "forces_key": "REF_forces", "stress_key": "REF_stress",
+        "loss": "stress" if stress else "weighted",
         "energy_weight": settings["energy_weight"], "forces_weight": settings["forces_weight"],
-        "stress_weight": 0, "compute_stress": False, "model": "MACE",
+        "stress_weight": settings["stress_weight"], "compute_stress": stress, "model": "MACE",
         "device": "cuda", "default_dtype": "float32", "num_workers": 0,
         "enable_cueq": settings["enable_cueq"], "ema_decay": 0.99,
     }
-    flags = ["--ema", "--amsgrad", "--save_cpu", "--save_all_checkpoints"]
-    if settings["init_mode"] == "scratch":
+    flags = ["--ema", "--amsgrad", "--save_cpu"]
+    if source["path"] is None:
         values.update(r_max=settings["r_max"], hidden_irreps=settings["hidden_irreps"])
         flags.append("--pair_repulsion")
     else:
-        values.update(foundation_model=settings["foundation_model"],
+        values.update(foundation_model=source["path"],
                       foundation_filter_elements=True, foundation_model_elements=False,
                       multiheads_finetuning=False)
-    return [f"--{key}={value}" for key, value in values.items()] + flags
+    return values, flags
+
+
+def mace_arguments(round_dir, config, seed, train_size, source):
+    settings = config["mace"]
+    root = round_dir / "mace" / f"seed_{seed}"
+    values, flags = finetune_arguments(
+        config, root, name="committee", seed=seed, train_file=root / "bootstrap.xyz",
+        epochs=settings["epochs"], batch_size=min(train_size, settings["batch_size"]), source=source)
+    # Monitoring only, on the full labeled set: no early stopping, and the final epoch is exported.
+    values.update(valid_file=round_dir / "train.xyz", eval_interval=max(1, settings["epochs"] - 1),
+                  patience=settings["epochs"] + 1)
+    return [f"--{key}={value}" for key, value in values.items()] + flags + ["--save_all_checkpoints"]
+
+
+def mismatched_state(model, source, readout_only):
+    """State entries of `model` that differ from `source` (readouts only, or every entry)."""
+    import torch
+
+    reference = source.state_dict()
+    mismatched = []
+    for name, value in model.state_dict().items():
+        if readout_only and not name.startswith("readouts."):
+            continue
+        other = reference.get(name)
+        if (other is None or other.shape != value.shape
+                or not torch.equal(value.detach().cpu(), other.detach().cpu().to(value.dtype))):
+            mismatched.append(name)
+    return mismatched
+
+
+def run_mace(arguments, root, source, record):
+    """Run MACE training that starts from every parameter of `source`, readouts included."""
+    from mace.cli import run_train
+    from mace.tools import build_default_arg_parser, model_script_utils
+
+    original_load = model_script_utils.load_foundations_elements
+    original_configure = run_train.configure_model
+    continued = source["kind"] == "previous_round"
+    verified = []
+
+    def load_all_parameters(model, foundation, z_table, **kwargs):
+        # MACE 0.3.16 takes load_readout from --foundation_filter_elements; set it explicitly.
+        kwargs["load_readout"] = True
+        model = original_load(model, foundation, z_table, **kwargs)
+        # The foundation transfer filters elements, so only its readouts are compared. A
+        # previous-round model has the same elements, so every entry must carry over unchanged.
+        mismatched = mismatched_state(model, foundation, readout_only=not continued)
+        if mismatched:
+            raise RuntimeError(f"Parameters not carried over from {source['path']}: {mismatched[:5]}")
+        verified.append(True)
+        return model
+
+    def record_initialization(*args, **kwargs):
+        model, outputs = original_configure(*args, **kwargs)
+        if source["path"] is not None and not verified:
+            raise RuntimeError(f"MACE did not transfer the parameters of {source['path']}")
+        atomic_json(root / "initialization.json", {
+            **record, "source": source, "transfer_verified": bool(verified),
+            "readout_sha256": parameter_hash(model, readout=True),
+            "trunk_sha256": parameter_hash(model, readout=False),
+            "trainable_parameters": sum(p.numel() for p in model.parameters() if p.requires_grad),
+            "frozen_parameters": sum(p.numel() for p in model.parameters() if not p.requires_grad),
+        })
+        return model, outputs
+
+    try:
+        # Process-local adapters; do not patch the shared package or alter any model file.
+        if source["path"] is not None:
+            model_script_utils.load_foundations_elements = load_all_parameters
+        run_train.configure_model = record_initialization
+        run_train.run(build_default_arg_parser().parse_args(arguments))
+    finally:
+        model_script_utils.load_foundations_elements = original_load
+        run_train.configure_model = original_configure
+
+
+def verify_bootstrap(round_dir, config, seed, train_sha256):
+    """The member's bootstrap file must be the protocol's draw from the verified labeled set."""
+    import numpy as np
+    from ase.io import read
+
+    root = round_dir / "mace" / f"seed_{seed}"
+    record = read_json(root / "bootstrap.json")
+    selected = read_json(round_dir / "round.json")["selected_before"]
+    positions = bootstrap_positions(config["seed"], seed, int(round_dir.name), len(selected)).tolist()
+    if (record["labeled_sha256"] != train_sha256 or record["positions"] != positions
+            or record["pool_indices"] != [selected[position] for position in positions]
+            or sha256(root / "bootstrap.xyz") != record["sha256"]):
+        raise ValueError(f"Bootstrap sample of seed {seed} is not the protocol's draw from the VASP labels")
+    labeled = read(round_dir / "train.xyz", index=":")
+    sample = read(root / "bootstrap.xyz", index=":")
+    if len(sample) != len(positions):
+        raise ValueError(f"Bootstrap sample of seed {seed} has the wrong size")
+    for atoms, position in zip(sample, positions, strict=True):
+        reference = labeled[position]
+        same = (atoms.info["pool_index"] == reference.info["pool_index"]
+                and atoms.info["REF_energy"] == reference.info["REF_energy"]
+                and np.array_equal(atoms.numbers, reference.numbers)
+                and np.array_equal(atoms.positions, reference.positions)
+                and np.array_equal(atoms.cell.array, reference.cell.array)
+                and np.array_equal(atoms.pbc, reference.pbc)
+                and np.array_equal(atoms.arrays["REF_forces"], reference.arrays["REF_forces"])
+                and np.array_equal(np.asarray(atoms.info["REF_stress"], dtype=float),
+                                   np.asarray(reference.info["REF_stress"], dtype=float), equal_nan=True))
+        if not same:
+            raise ValueError(f"Bootstrap sample of seed {seed} differs from the verified labels")
+    return record
 
 
 EVAL_CHUNK_BATCHES = 32   # evaluation batches whose neighbour lists are held in host memory at once
@@ -372,60 +501,29 @@ def predict_candidates(path, model_path, settings, chunk_batches=EVAL_CHUNK_BATC
 
 def mace_member(round_dir, config, seed):
     train_sha256 = verify_training_labels(round_dir)
+    bootstrap = verify_bootstrap(round_dir, config, seed, train_sha256)
     import numpy as np
     import torch
-    from mace.cli import run_train
-    from mace.tools import build_default_arg_parser, model_script_utils
 
     root = round_dir / "mace" / f"seed_{seed}"
     root.mkdir(parents=True, exist_ok=True)
     if (root / "result.json").exists():
         result = read_json(root / "result.json")
-        if result.get("train_sha256") != train_sha256:
-            raise ValueError("Cached committee member used different VASP labels")
+        if result.get("train_sha256") != train_sha256 or result.get("bootstrap_sha256") != bootstrap["sha256"]:
+            raise ValueError("Cached committee member used different VASP labels or bootstrap sample")
         if sha256(result["model"]) != result["model_sha256"] or sha256(root / "predictions.npz") != result["predictions_sha256"]:
             raise ValueError("Changed cached committee member")
         return
     settings = config["mace"]
-    train_size = len(read_json(round_dir / "round.json")["selected_before"])
-    args = mace_arguments(round_dir, config, seed, train_size)
+    # Round 1 starts from the foundation model; later rounds continue from this member's previous model.
+    source = committee_source(round_dir, config, seed)
+    if source["path"] is not None and sha256(source["path"]) != source["sha256"]:
+        raise ValueError(f"Initial model changed: {source['path']}")
+    args = mace_arguments(round_dir, config, seed, len(bootstrap["positions"]), source)
     atomic_json(root / "arguments.json", args)
-    original_load = model_script_utils.load_foundations_elements
-    original_configure = run_train.configure_model
-    transfer_verified = False
-
-    def load_without_readout(model, foundation, z_table, **kwargs):
-        nonlocal transfer_verified
-        before = parameter_hash(model, readout=True)
-        kwargs["load_readout"] = False
-        model = original_load(model, foundation, z_table, **kwargs)
-        if parameter_hash(model, readout=True) != before:
-            raise RuntimeError("Foundation transfer overwrote the random readout")
-        transfer_verified = True
-        return model
-
-    def record_initialization(*args, **kwargs):
-        model, outputs = original_configure(*args, **kwargs)
-        atomic_json(root / "initialization.json", {
-            "mode": settings["init_mode"], "seed": seed,
-            "random_readout_preserved": transfer_verified,
-            "readout_sha256": parameter_hash(model, readout=True),
-            "trunk_sha256": parameter_hash(model, readout=False),
-            "trainable_parameters": sum(p.numel() for p in model.parameters() if p.requires_grad),
-        })
-        return model, outputs
-
     started = time.monotonic()
-    try:
-        # A process-local adapter: installed MACE 0.3.16 misroutes its readout flag.
-        # Do not patch the shared package or alter any foundation artifact.
-        if settings["init_mode"] == "finetune":
-            model_script_utils.load_foundations_elements = load_without_readout
-        run_train.configure_model = record_initialization
-        run_train.run(build_default_arg_parser().parse_args(args))
-    finally:
-        model_script_utils.load_foundations_elements = original_load
-        run_train.configure_model = original_configure
+    run_mace(args, root, source, {"mode": settings["init_mode"], "seed": seed, "round": int(round_dir.name),
+                                  "bootstrap_sha256": bootstrap["sha256"]})
     epoch = settings["epochs"] - 1
     checkpoint = root / "checkpoints" / f"committee_run-{seed}_epoch-{epoch}.pt"
     model_path = root / "checkpoints" / f"committee_run-{seed}.model"
@@ -451,12 +549,65 @@ def mace_member(round_dir, config, seed):
     atomic_npz(root / "predictions.npz", energy=energy, forces=force_array, offsets=offsets, pool_index=pool_index)
     atomic_json(root / "result.json", {
         "seed": seed, "model": str(model_path), "model_sha256": sha256(model_path),
-        "label_source": "VASP", "train_sha256": train_sha256,
-        "checkpoint": str(checkpoint), "epoch": epoch,
+        "label_source": "VASP", "train_sha256": train_sha256, "bootstrap_sha256": bootstrap["sha256"],
+        "initialized_from": source, "checkpoint": str(checkpoint), "epoch": epoch,
         "predictions_sha256": sha256(root / "predictions.npz"),
         "training_seconds": training_seconds, "evaluation_seconds": time.monotonic() - started,
         "cpu_affinity": sorted(os.sched_getaffinity(0)), "torch_threads": torch.get_num_threads(),
         "cuda_visible_devices": os.environ["CUDA_VISIBLE_DEVICES"],
+    })
+
+
+def final_model(final_dir, config):
+    """Fine-tune the final potential from the foundation model on every selected configuration."""
+    from ase.io import read
+
+    settings, final = config["mace"], config["final"]
+    train_path = Path(config["output_xyz"])
+    train_sha256 = sha256(train_path)
+    result_path = final_dir / "result.json"
+    if result_path.exists():
+        result = read_json(result_path)
+        if result["train_sha256"] != train_sha256 or sha256(result["model"]) != result["model_sha256"]:
+            raise ValueError("Cached final potential used other configurations or changed")
+        return
+    frames = read(train_path, index=":")
+    if any(atoms.info.get("label_source") != "VASP" for atoms in frames):
+        raise ValueError("The final potential is trained on VASP labels only")
+    size = len(frames)
+    # MACE holds out int(valid_fraction * size) configurations, but at least one.
+    train_count = size if final["valid_xyz"] else min(size - int(final["valid_fraction"] * size), size - 1)
+    if train_count < 1:
+        raise ValueError("Too few selected configurations for a validation hold-out; set final.valid_xyz")
+    source = foundation_source(config)
+    values, flags = finetune_arguments(
+        config, final_dir, name="final", seed=config["seed"], train_file=train_path,
+        epochs=final["max_epochs"], batch_size=min(settings["batch_size"], train_count), source=source)
+    if final["valid_xyz"]:
+        values["valid_file"] = final["valid_xyz"]
+    else:
+        values["valid_fraction"] = final["valid_fraction"]
+    args = [f"--{key}={value}" for key, value in values.items()] + flags
+    atomic_json(final_dir / "arguments.json", args)
+    if (final_dir / "checkpoints").exists():
+        # An interrupted earlier fit: MACE exports the highest-epoch checkpoint it finds, so set the old ones aside.
+        (final_dir / "checkpoints").rename(final_dir / f"checkpoints.interrupted-{time.strftime('%Y%m%d-%H%M%S')}")
+    started = time.monotonic()
+    run_mace(args, final_dir, source, {"mode": settings["init_mode"], "seed": config["seed"],
+                                       "train_sha256": train_sha256})
+    # Without --save_all_checkpoints MACE keeps only the best validation checkpoint and exports it.
+    tag = f"final_run-{config['seed']}"
+    model_path = final_dir / "checkpoints" / f"{tag}.model"
+    epochs = sorted(int(path.stem.rsplit("-", 1)[1]) for path in final_dir.glob(f"checkpoints/{tag}_epoch-*.pt"))
+    if not model_path.is_file() or not epochs:
+        raise RuntimeError(f"Missing final MACE artifact in {final_dir}")
+    atomic_json(result_path, {
+        "model": str(model_path), "model_sha256": sha256(model_path),
+        "train_xyz": str(train_path), "train_sha256": train_sha256, "configurations": size,
+        "validation": final["valid_xyz"] or f"random hold-out, valid_fraction={final['valid_fraction']}",
+        "max_epochs": final["max_epochs"], "best_epoch": epochs[-1], "initialized_from": source,
+        "training_seconds": time.monotonic() - started,
+        "cuda_visible_devices": os.environ.get("CUDA_VISIBLE_DEVICES"),
     })
 
 
@@ -510,8 +661,9 @@ def committee(round_dir, config):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("task", choices=("cnf", "cnf-train", "committee", "mace", "nll-allocate", "nll-shard",
-                                         "nll-part", "vasp2"))
-    parser.add_argument("round_dir", type=Path, help="round directory (vasp2: the label attempt directory)")
+                                         "nll-part", "vasp2", "final"))
+    parser.add_argument("round_dir", type=Path,
+                        help="round directory (vasp2: the label attempt directory; final: workdir/final)")
     parser.add_argument("--seed", type=int)
     parser.add_argument("--cpus")
     parser.add_argument("--shard", type=int)
@@ -526,7 +678,8 @@ def main():
         from workflow.utils.vasp_two_step import run_attempt
         run_attempt(round_dir, read_json(round_dir.parents[2] / "protocol.json"))
         return
-    config = read_json(round_dir.parents[1] / "protocol.json")["config"]
+    workdir = round_dir.parent if args.task == "final" else round_dir.parents[1]
+    config = read_json(workdir / "protocol.json")["config"]
     if args.task == "committee":
         # Do not restrict the orchestrator to eight CPUs before dividing its 32 CPUs.
         committee(round_dir, config)
@@ -543,6 +696,8 @@ def main():
             cnf(round_dir, config, evaluate=False)
         elif args.task == "nll-part":
             nll_part(round_dir, config, args.slot, args.slots)
+        elif args.task == "final":
+            final_model(round_dir, config)
         else:
             if args.seed not in config["mace"]["seeds"]:
                 raise ValueError("Seed is not a configured committee member")

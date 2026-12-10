@@ -7,14 +7,16 @@ import fcntl
 import importlib.metadata
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import time
 
 import numpy as np
 from workflow.utils.cnf_qbc_common import (
-    REPO, acquire, atomic_json, atomic_npz, candidate_indices, initial_indices, load_config, load_npz,
-    merge_nll_parts, pack_pool, read_json, sha256, source_hashes, thread_env, write_xyz,
+    REPO, acquire, atomic_json, atomic_npz, bootstrap_positions, candidate_indices, committee_source,
+    initial_indices, load_config, load_npz, merge_nll_parts, pack_pool, read_json, sha256, source_hashes,
+    thread_env, write_xyz,
 )
 from workflow.utils.cnf_qbc_slurm import announce_job, active_job, run_allocation
 from workflow.utils.pcnf_schedule import SEMANTICS as GATE_SEMANTICS, gate_count, gate_record, preview
@@ -144,9 +146,10 @@ def make_protocol(config):
     uses_committee = method == "pcnf_qbc"
     two_step = config.get("label_backend", "vasp") == "vasp_two_step"
     sharded = config["cnf"].get("nll_gpus", 1) > 1
+    final = uses_committee and config["final"]["enabled"]
     mace_root = Path(importlib.util.find_spec("mace").origin).parent
     return {
-        "version": 3, "config": config, "pool_sha256": sha256(config["pool_xyz"]),
+        "version": 4, "config": config, "pool_sha256": sha256(config["pool_xyz"]),
         "vasp": input_protocol(config),
         "vasp_numerical_retry_policy": [] if two_step else [dict(profile) for profile in SCF_RETRY_POLICY],
         "foundation_sha256": sha256(config["mace"]["foundation_model"]) if uses_committee and config["mace"]["foundation_model"] else None,
@@ -167,11 +170,23 @@ def make_protocol(config):
             "gate_schedule": GATE_SEMANTICS if method == "pcnf_qbc" else None,
             "density": "sort descending NLL; do not exponentiate or normalize density",
             "uncertainty": "population force std (ddof=0), component norm, atomwise p95 or mean" if uses_committee else None,
-            "ties": "smaller original zero-based pool index",
-            "mace_initialization": "fresh every round; finetune retains independently randomized readouts" if uses_committee else None,
-            "mace_monitoring": "training set only, no independent validation; no early stopping" if uses_committee else None,
+            "ties": "earlier candidate: higher NLL inside the density gate, else smaller original zero-based pool index",
+            "degenerate_committee": ("zero disagreement on every candidate selects the highest-NLL gated candidate; "
+                                     "refused when no CNF ranking exists") if uses_committee else None,
+            "mace_training_data": ("each member fits its own bootstrap sample (n draws with replacement from the n "
+                                   "labeled configurations), redrawn every round with numpy "
+                                   "default_rng([seed, member seed, round])") if uses_committee else None,
+            "mace_initialization": ("round 1: foundation model, every parameter including the readouts; later rounds: "
+                                    "every parameter of the same member after the previous round; fresh optimizer, "
+                                    "LR schedule and EMA") if uses_committee else None,
+            "mace_monitoring": "full labeled set, monitoring only; no early stopping" if uses_committee else None,
             "mace_checkpoint": "EMA weights at the final requested epoch, not the best earlier epoch" if uses_committee else None,
-            "final_fit": "none after target_size points have been selected",
+            "cnf_initialization": ("round 1: random (cnf.seed); later rounds: the previous round's CNF parameters; "
+                                   "fresh optimizer and LR schedule") if config["cnf"]["warm_start"]
+                                  else "random (cnf.seed) every round",
+            "final_fit": ("foundation model fine-tuned on every selected configuration, every parameter including the "
+                          "readouts, for at most final.max_epochs epochs; EMA weights of the best validation epoch")
+                         if final else "none after target_size points have been selected",
             "labels": ("VASP two-step: GGA wavefunction seed, then static hybrid single point from its WAVECAR; "
                        "force-consistent TOTEN; tensile-positive stress; original pool labels ignored") if two_step
                       else "VASP single points only; force-consistent TOTEN; original pool labels ignored",
@@ -219,15 +234,34 @@ def validate_records(records, config, pool_size):
             raise ValueError("Broken selection order")
 
 
+def write_bootstraps(round_dir, config, pool, selected, round_number):
+    """Freeze each member's own bootstrap sample of the labeled set before the committee is trained."""
+    labeled_sha256 = sha256(round_dir / "train.xyz")
+    for seed in config["mace"]["seeds"]:
+        root = round_dir / "mace" / f"seed_{seed}"
+        positions = bootstrap_positions(config["seed"], seed, round_number, len(selected)).tolist()
+        indices = [int(selected[position]) for position in positions]
+        write_xyz(root / "bootstrap.xyz", pool, indices, labels=True)
+        record = {"seed": seed, "round": round_number, "rng_entropy": [config["seed"], seed, round_number],
+                  "positions": positions, "pool_indices": indices, "distinct": len(set(indices)),
+                  "labeled_sha256": labeled_sha256, "sha256": sha256(root / "bootstrap.xyz")}
+        if (root / "bootstrap.json").exists() and read_json(root / "bootstrap.json") != record:
+            raise ValueError(f"Bootstrap sample of seed {seed} changed on round recovery")
+        atomic_json(root / "bootstrap.json", record)
+
+
 def committee_scores(round_dir, config, candidates):
-    energies, forces, readouts, results = [], [], [], []
+    energies, forces, results = [], [], []
     offsets = None
+    labeled_sha256 = sha256(round_dir / "train.xyz")
     for seed in config["mace"]["seeds"]:
         root = round_dir / "mace" / f"seed_{seed}"
         result = read_json(root / "result.json")
-        if (result.get("label_source") != "VASP"
-                or result.get("train_sha256") != sha256(round_dir / "train.xyz")):
-            raise ValueError("Committee predictions came from different/non-VASP training labels")
+        bootstrap = read_json(root / "bootstrap.json")
+        if (result.get("label_source") != "VASP" or result.get("train_sha256") != labeled_sha256
+                or bootstrap["labeled_sha256"] != labeled_sha256
+                or result.get("bootstrap_sha256") != bootstrap["sha256"]):
+            raise ValueError("Committee member was not trained on its bootstrap sample of the VASP labels")
         if sha256(root / "predictions.npz") != result["predictions_sha256"] or sha256(result["model"]) != result["model_sha256"]:
             raise ValueError("Changed member model/predictions")
         predictions = load_npz(root / "predictions.npz")
@@ -239,20 +273,19 @@ def committee_scores(round_dir, config, candidates):
         energies.append(predictions["energy"])
         forces.append([predictions["forces"][start:stop] for start, stop in zip(offsets[:-1], offsets[1:])])
         initialization = read_json(root / "initialization.json")
-        if config["mace"]["init_mode"] == "finetune" and not initialization["random_readout_preserved"]:
-            raise ValueError("Fine-tuning did not preserve random readout initialization")
-        readouts.append(initialization["readout_sha256"])
+        source = committee_source(round_dir, config, seed)
+        if (initialization["source"] != source or result.get("initialized_from") != source
+                or (source["path"] is not None and not initialization["transfer_verified"])):
+            raise ValueError("Committee member did not start from the foundation model or its previous-round model")
         results.append(result)
-    if len(set(readouts)) != 4:
-        raise ValueError("Committee members do not have four distinct random readouts")
     for index, first in enumerate(results):
         for second in results[index + 1:]:
             if set(first["cpu_affinity"]) & set(second["cpu_affinity"]):
                 raise RuntimeError("MACE members shared logical CPUs")
     arrays = _compute_uncertainty_from_predictions(np.asarray(energies), forces)
     scores = select_metric_scores(config["uncertainty_metric"], arrays)
-    if not np.isfinite(scores).all() or not np.any(scores > 0):
-        raise ValueError("Degenerate/nonfinite committee uncertainty; refusing an arbitrary acquisition")
+    if not np.isfinite(scores).all():
+        raise ValueError("Nonfinite committee uncertainty")
     return scores, results
 
 
@@ -275,6 +308,7 @@ def run_round(config, pool, records, round_number):
         if (round_dir / "train_labels.json").exists() and read_json(round_dir / "train_labels.json") != manifest:
             raise ValueError("VASP training labels changed on round recovery")
         atomic_json(round_dir / "train_labels.json", manifest)
+        write_bootstraps(round_dir, config, pool, request["selected_before"], round_number)
     started = time.monotonic()
     print(f"Round {round_number}: training on {len(records)} selected frames", flush=True)
     nll = None
@@ -302,7 +336,7 @@ def run_round(config, pool, records, round_number):
               f"candidates={len(candidates)}, CNF={'yes' if uses_cnf else 'skipped'}", flush=True)
     write_xyz(round_dir / "candidates.xyz", pool, candidates, labels=False)
     atomic_json(round_dir / "candidate_indices.json", candidates.tolist())
-    members, committee_seconds = [], 0.0
+    members, committee_seconds, degenerate = [], 0.0, None
     scores = [None] * len(candidates)
     chosen, chosen_score = int(candidates[0]), None
     if uses_committee:
@@ -317,6 +351,13 @@ def run_round(config, pool, records, round_number):
                            round_dir / "slurm", gpus=4, walltime=config["slurm"]["committee_time"],
                            name=f"{config['slurm']['job_name']}-{os.environ['SLURM_JOB_ID']}-r{round_number:03d}")
         scores, members = committee_scores(round_dir, config, candidates)
+        # Members fitted to one configuration from the same parameters can agree exactly.
+        degenerate = not np.any(scores > 0)
+        if degenerate and nll is None:
+            raise ValueError("Zero committee disagreement and no CNF ranking; refusing an arbitrary acquisition")
+        if degenerate:
+            print(f"Round {round_number}: zero committee disagreement on every candidate; "
+                  "selecting the highest-NLL gated candidate", flush=True)
         chosen = acquire(candidates, scores)
         chosen_score = float(scores[np.flatnonzero(candidates == chosen)[0]])
         committee_seconds = time.monotonic() - committee_started
@@ -331,6 +372,7 @@ def run_round(config, pool, records, round_number):
     result = {
         "record": chosen_record, "candidate_count": len(candidates),
         "cnf": read_json(round_dir / "cnf.json") if uses_cnf else None, "members": members,
+        "committee_degenerate": degenerate,
         "committee_wall_seconds_including_queue": committee_seconds,
         "round_wall_seconds_including_queue": time.monotonic() - started,
     }
@@ -355,17 +397,24 @@ def run(config):
             if read_json(root / "protocol.json") != protocol:
                 raise ValueError("Config, source, package or pool changed: use a new workdir")
         else:
-            if Path(config["output_xyz"]).exists() or Path(config["output_xyz"]).with_suffix(".indices.csv").exists():
+            output = Path(config["output_xyz"])
+            if any(path.exists() for path in (output, output.with_suffix(".indices.csv"), output.with_suffix(".model"))):
                 raise FileExistsError("Refusing to overwrite an unrelated final selection")
             atomic_json(root / "protocol.json", protocol)
         snapshot_inputs(config, protocol)
         ensure, load = label_ops(config)
         if not (root / "pool.json").is_file():
             pack_pool(config, root / "pool.npz")
-            atomic_json(root / "pool.json", {"sha256": sha256(root / "pool.npz")})
+            elements = np.unique(load_npz(root / "pool.npz")["atomic_numbers"]).tolist()
+            atomic_json(root / "pool.json", {"sha256": sha256(root / "pool.npz"), "atomic_numbers": elements})
         if sha256(root / "pool.npz") != read_json(root / "pool.json")["sha256"]:
             raise ValueError("Packed pool was modified")
         pool = load_npz(root / "pool.npz")
+        if config["method"] == "pcnf_qbc" and config["mace"]["e0s"] != "average":
+            missing = sorted(set(read_json(root / "pool.json")["atomic_numbers"])
+                             - {int(z) for z in config["mace"]["e0s"]})
+            if missing:
+                raise ValueError(f"mace.e0s has no isolated-atom energy for atomic numbers {missing}")
         state_path = root / "state.json"
         if state_path.exists():
             state = read_json(state_path)
@@ -431,10 +480,37 @@ def run(config):
                 raise ValueError("Final XYZ forces mismatch")
             if atoms.info["REF_energy"] != pool["energy"][index]:
                 raise ValueError("Final XYZ energy mismatch")
-        state.update(status="complete", output_xyz=str(output), output_sha256=sha256(output),
+        state.update(status="selected", output_xyz=str(output), output_sha256=sha256(output),
                      output_csv=str(output.with_suffix(".indices.csv")))
         atomic_json(state_path, state)
+        if config["method"] == "pcnf_qbc" and config["final"]["enabled"]:
+            state["final_model"] = train_final(config, output)
+        state["status"] = "complete"
+        atomic_json(state_path, state)
         print(f"COMPLETE: {output}", flush=True)
+
+
+def train_final(config, output):
+    """Fine-tune the final potential on the main GPU and copy it next to the selected configurations."""
+    root = Path(config["workdir"]) / "final"
+    root.mkdir(parents=True, exist_ok=True)
+    if not (root / "result.json").is_file():
+        print(f"Fine-tuning the final potential on {output}", flush=True)
+        with (root / "final.log").open("a") as log:
+            subprocess.run([sys.executable, "-u", str(WORKER), "final", str(root)],
+                           stdout=log, stderr=subprocess.STDOUT, env=thread_env(), check=True)
+    result = read_json(root / "result.json")
+    if result["train_sha256"] != sha256(output) or sha256(result["model"]) != result["model_sha256"]:
+        raise ValueError("The final potential was not fitted to the committed selection, or it changed")
+    destination = output.with_suffix(".model")
+    if not destination.exists() or sha256(destination) != result["model_sha256"]:
+        temporary = destination.with_name(f".{destination.name}.{os.getpid()}.tmp")
+        shutil.copyfile(result["model"], temporary)
+        os.replace(temporary, destination)
+    print(f"Final potential: {destination} (best validation epoch {result['best_epoch']} "
+          f"of {result['max_epochs']})", flush=True)
+    return {"model": str(destination), "model_sha256": result["model_sha256"],
+            "best_epoch": result["best_epoch"], "record": str(root / "result.json")}
 
 
 def main(method, entrypoint):

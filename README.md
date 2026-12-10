@@ -1,6 +1,6 @@
 # pCNF-QBC
 
-Progressive CNF-QBC (pCNF-QBC) selects atomic configurations for labeling and fine-tuning machine learning interatomic potentials. A continuous normalizing flow (CNF) estimates which configurations are rare under the distribution learned from the selected structures. A committee of four MACE potentials ranks these candidates by force disagreement, and VASP supplies the reference label for the next selected structure. As the labeled set grows, the committee scores a progressively larger fraction of the remaining pool.
+Progressive CNF-QBC (pCNF-QBC) selects atomic configurations for labeling and fine-tuning machine learning interatomic potentials. A continuous normalizing flow (CNF) estimates which configurations are rare under the distribution learned from the selected structures. A committee of four MACE potentials ranks these candidates by force disagreement, and VASP supplies the reference label for the next selected structure. As the labeled set grows, the committee scores a progressively larger fraction of the remaining pool. Each committee member is fine-tuned from a pretrained MACE model on its own bootstrap sample of the labeled structures. After each new label, the members and the CNF continue training from their previous parameters. Once the target number of structures is labeled, the workflow fine-tunes the final potential on all of them.
 
 ## Repository layout
 
@@ -29,7 +29,8 @@ Edit `pcnf_qbc.yaml` to set the inputs and destinations for your run.
 | --- | --- |
 | `pool_xyz` | An ASE-readable extended XYZ file with a nonzero simulation cell for every geometry. Set `cnf.pbc` to match the pool and `cnf.num_elements` to cover its largest atomic number. |
 | `vasp` | Paths to `INCAR`, `KPOINTS`, and `POTCAR`, plus the VASP executable and module for your system. |
-| `mace.foundation_model` | A local MACE foundation model for the example's `finetune` mode. |
+| `mace.foundation_model`, `mace.e0s` | A local MACE foundation model, and isolated-atom energies at the reference level of theory for every element in the pool. The other `mace` settings apply to both the committee and the final potential. |
+| `final` | The number of epochs and the validation set for fine-tuning the final potential. |
 | `workdir`, `output_xyz` | A run directory and the destination for the selected, labeled structures. |
 | `target_size`, `schedule` | The total number of labeled structures, including the initial selection, and the schedule for widening the candidate pool. |
 
@@ -40,7 +41,7 @@ python workflow/pcnf_qbc.py --config pcnf_qbc.yaml --dry-run
 python workflow/pcnf_qbc.py --config pcnf_qbc.yaml --submit
 ```
 
-The dry run checks the local inputs and previews the candidate counts on the CPU. Submission requests one GPU for the main workflow and a separate four-GPU allocation for committee scoring and training. The workflow writes the selected configurations with reference energies and forces to `output_xyz`, and their pool indices and selection order to a sibling `.indices.csv` file. The [example configurations](workflow/configs/) also cover CNF-only and FPS-QBC selection.
+The dry run checks the local inputs and previews the candidate counts on the CPU. Submission requests one GPU for the main workflow and a separate four-GPU allocation for committee scoring and training. The workflow writes the selected configurations with reference energies and forces to `output_xyz`, their pool indices and selection order to a sibling `.indices.csv` file, and the fine-tuned potential to a sibling `.model` file. The [example configurations](workflow/configs/) also cover CNF-only and FPS-QBC selection.
 
 ## Train and score a standalone CNF
 
@@ -59,4 +60,4 @@ python src/estimate.py nll --ckpt /path/to/run/checkpoints/last.ckpt \
   --xyz /path/to/candidates.xyz --out scored.xyz
 ```
 
-Training creates a timestamped directory under `out_root`. Use its `checkpoints/last.ckpt` for scoring. The output XYZ contains `nll`, `nll_per_atom`, and `bpd` (bits per dimension) for each structure.
+Training creates a timestamped directory under `out_root`. Use its `checkpoints/last.ckpt` for scoring. To continue from the parameters of an earlier fit, set `init_checkpoint` to its `checkpoints/last.ckpt`. The output XYZ contains `nll`, `nll_per_atom`, and `bpd` (bits per dimension) for each structure.

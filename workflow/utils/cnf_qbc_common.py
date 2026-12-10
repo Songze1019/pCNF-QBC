@@ -15,7 +15,8 @@ REPO = Path(__file__).resolve().parents[2]
 DEFAULTS = {
     "pool_xyz": None, "workdir": None, "output_xyz": None,
     "initial_size": 1, "target_size": 128, "seed": 42,
-    "candidate_fraction": 1.0, "uncertainty_metric": "force_std_p95",
+    "candidate_fraction": 1.0,
+    "uncertainty_metric": "force_std_mean",   # U_F: atom mean of the committee force standard deviation
     "label_source": "VASP", "expected_pool_sha256": None,
     "initial_indices": None,      # explicit initial pool indices instead of the seeded random draw
     "label_backend": "vasp",      # vasp (one step on the main GPU) | vasp_two_step (seed + hybrid, 4-GPU job)
@@ -29,17 +30,28 @@ DEFAULTS = {
         "prior_std": 1.0, "lr": 0.0005, "loss_type": "mse",
         "cutoff_mode": "smooth", "allow_legacy_cutoff": False,
         "nll_gpus": 1,            # 1: main GPU; a multiple of 4: concurrent four-GPU NLL allocations
+        "warm_start": True,       # continue each round from the previous round's CNF parameters
     },
+    # Fine-tuning settings shared by the committee and the final potential.
     "mace": {
         "init_mode": "scratch", "foundation_model": None,
-        "seeds": [0, 1, 2, 3], "epochs": 50, "batch_size": 4,
+        "seeds": [0, 1, 2, 3],
+        "epochs": 20,             # committee epochs per round, continuing from the previous round
+        "batch_size": 4,
         "eval_batch_size": 32, "lr": None, "r_max": 6.0,
-        "hidden_irreps": "32x0e + 32x1o", "energy_weight": 1.0,
-        "forces_weight": 10.0, "enable_cueq": False,
+        "hidden_irreps": "32x0e + 32x1o", "energy_weight": 100.0,
+        "forces_weight": 1000.0, "stress_weight": 0.0, "enable_cueq": False,
         "e0s": "average",         # or {atomic number: isolated-atom energy in eV}
     },
     "slurm": {"main_time": "2-00:00:00", "committee_time": "01:00:00",
               "job_name": "cnf-qbc", "nll_time": "02:00:00", "label_time": "01:00:00"},
+}
+# pCNF-QBC only: fine-tune the final potential on all selected configurations.
+FINAL_DEFAULTS = {
+    "enabled": True,
+    "max_epochs": 200,            # the exported weights are those of the best validation epoch
+    "valid_fraction": 0.1,        # random hold-out from the selected set when valid_xyz is null
+    "valid_xyz": None,            # optional labeled validation set instead of the hold-out
 }
 
 
@@ -93,6 +105,7 @@ def load_config(path, method):
             raise ValueError("pcnf_qbc derives the density gate from schedule; remove candidate_fraction")
         del config["candidate_fraction"]
         config["schedule"] = dict(SCHEDULE_DEFAULTS)
+        config["final"] = dict(FINAL_DEFAULTS)
         config["mace"]["init_mode"] = "finetune"
     for key, value in raw.items():
         if key not in config:
@@ -114,6 +127,8 @@ def load_config(path, method):
         raise ValueError("cnf.cutoff_mode must be smooth or legacy")
     if type(config["cnf"]["allow_legacy_cutoff"]) is not bool:
         raise ValueError("cnf.allow_legacy_cutoff must be a boolean")
+    if type(config["cnf"]["warm_start"]) is not bool:
+        raise ValueError("cnf.warm_start must be a boolean")
     if (config["cnf"]["cutoff_mode"] == "legacy"
             and not config["cnf"]["allow_legacy_cutoff"]):
         raise ValueError("legacy CNF requires cnf.allow_legacy_cutoff: true")
@@ -195,6 +210,24 @@ def load_config(path, method):
         raise ValueError("scratch must not specify a foundation_model")
     if mace["lr"] is None:
         mace["lr"] = 0.01 if mace["init_mode"] == "scratch" else 0.0001
+    for key in ("lr", "energy_weight", "forces_weight", "stress_weight"):
+        if isinstance(mace[key], str):
+            raise ValueError(f"mace.{key} must be a number; YAML reads 1e-3 as text, write 0.001")
+        if type(mace[key]) not in (int, float) or not math.isfinite(mace[key]) or mace[key] < 0:
+            raise ValueError(f"mace.{key} must be a nonnegative number")
+    if mace["lr"] <= 0 or mace["forces_weight"] <= 0:
+        raise ValueError("mace.lr and mace.forces_weight must be positive")
+    final = config["final"]
+    if type(final["enabled"]) is not bool:
+        raise ValueError("final.enabled must be a boolean")
+    if type(final["max_epochs"]) is not int or final["max_epochs"] < 1:
+        raise ValueError("final.max_epochs must be a positive integer")
+    if type(final["valid_fraction"]) not in (int, float) or not 0 < final["valid_fraction"] < 1:
+        raise ValueError("final.valid_fraction must lie strictly between 0 and 1")
+    if final["valid_xyz"] is not None:
+        final["valid_xyz"] = str((path.parent / final["valid_xyz"]).resolve())
+        if not Path(final["valid_xyz"]).is_file():
+            raise FileNotFoundError(final["valid_xyz"])
     if mace["e0s"] != "average":
         if not isinstance(mace["e0s"], dict) or not mace["e0s"]:
             raise ValueError("mace.e0s must be 'average' or a mapping {atomic number: energy in eV}")
@@ -251,8 +284,39 @@ def acquire(candidates, scores):
     candidates, scores = np.asarray(candidates), np.asarray(scores)
     if scores.shape != candidates.shape or not np.isfinite(scores).all():
         raise ValueError("Invalid committee uncertainty")
-    # Equal uncertainty is resolved by the original pool index, not array order.
-    return int(candidates[np.lexsort((candidates, -scores))[0]])
+    # Equal uncertainty goes to the earlier candidate: gated candidates are in descending NLL
+    # (then pool index) order, and an ungated pool is in pool-index order.
+    return int(candidates[np.lexsort((np.arange(len(candidates)), -scores))[0]])
+
+
+def bootstrap_positions(seed, member_seed, round_number, size):
+    """One committee member's bootstrap sample: `size` draws with replacement from the labeled set."""
+    if size < 1:
+        raise ValueError("Bootstrap needs at least one labeled configuration")
+    return np.random.default_rng([int(seed), int(member_seed), int(round_number)]).integers(0, size, size=size)
+
+
+def foundation_source(config):
+    """The pretrained model that fine-tuning starts from (no model in scratch mode)."""
+    if config["mace"]["init_mode"] == "finetune":
+        return {"kind": "foundation", "round": None, "path": config["mace"]["foundation_model"],
+                "sha256": sha256(config["mace"]["foundation_model"])}
+    return {"kind": "scratch", "round": None, "path": None, "sha256": None}
+
+
+def committee_source(round_dir, config, seed):
+    """Initial parameters of one committee member in this round.
+
+    Round 1 starts from the foundation model (or a random initialization in scratch mode); every
+    later round continues from the same member's exported model of the previous round.
+    """
+    round_dir = Path(round_dir)
+    number = int(round_dir.name)
+    if number > 1:
+        result = read_json(round_dir.parent / f"{number - 1:04d}" / "mace" / f"seed_{seed}" / "result.json")
+        return {"kind": "previous_round", "round": number - 1, "path": result["model"],
+                "sha256": result["model_sha256"]}
+    return foundation_source(config)
 
 
 def nll_batch_starts(size, batch_size):

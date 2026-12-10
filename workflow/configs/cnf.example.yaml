@@ -19,7 +19,8 @@ cnf:
   pbc: false                 # true for fully periodic systems; must match every frame.
   num_elements: 83            # Must cover the largest atomic number in the pool.
   loss_type: mse
-  epochs: 50
+  epochs: 50                 # Per round.
+  warm_start: true           # Each round continues from the previous round's CNF parameters.
   steps: 200
   probes: 1
   seed: 42

@@ -2,6 +2,7 @@
 # f(N) = f_min ** (1 - w(N)) highest-NLL fraction of the remaining pool, w(N) rising 0 -> 1 on a
 # cosine ramp in log N between n_on and n_off (N = labeled configurations before the round).
 # At w = 0 the gate keeps the fraction f_min. At w = 1 the committee ranks the whole remaining pool.
+# Values follow the Pt13 settings of the Supplemental Material; comments give those for liquid water.
 pool_xyz: /absolute/path/to/pool.xyz
 workdir: /absolute/path/to/new_pcnf_qbc_run
 output_xyz: /absolute/path/to/new_pcnf_qbc_run/selected.xyz
@@ -10,13 +11,13 @@ label_source: VASP
 initial_size: 1
 target_size: 128             # Includes the initial random point.
 seed: 42
-uncertainty_metric: force_std_p95
+uncertainty_metric: force_std_mean  # U_F: atom mean of the committee force standard deviation.
 
 schedule:
   kind: cosine_log
   f_min: 0.05                # Gate fraction while w = 0.
-  n_on: 64                   # w = 0 up to here (system specific; set from a recall diagnostic).
-  n_off: 256                 # w = 1 from here: whole remaining pool, no CNF.
+  n_on: 64                   # w = 0 up to here (system specific; water: 4).
+  n_off: 256                 # w = 1 from here: whole remaining pool, no CNF (water: 32).
 
 vasp:
   incar: /absolute/path/to/INCAR
@@ -27,10 +28,11 @@ vasp:
   dipol_mode: geometry_center
 
 cnf:
-  pbc: false                 # true for fully periodic systems; must match every frame.
+  pbc: false                 # true for fully periodic systems (water); must match every frame.
   num_elements: 83           # Must cover the largest atomic number in the pool.
   loss_type: mse
-  epochs: 50
+  epochs: 50                 # Per round.
+  warm_start: true           # Each round continues from the previous round's CNF parameters.
   steps: 200
   probes: 1
   seed: 42
@@ -39,17 +41,28 @@ cnf:
   cutoff_mode: smooth
   allow_legacy_cutoff: false
 
-mace:
-  init_mode: finetune        # Each committee member starts from the foundation model.
+mace:                        # Shared by the committee and the final potential.
+  init_mode: finetune        # Round 1 starts from every foundation parameter, readouts included.
   foundation_model: /home/huosongze/.mace/mace-omat-0-small.model
+  e0s: {78: -0.59245089}     # Isolated-atom energies in eV (water: {1: -1.87261069, 8: -4.99066077}).
   seeds: [0, 1, 2, 3]
-  epochs: 50
+  epochs: 20                 # Per round: each member fits its own bootstrap sample of the labeled set,
+                             # continuing from its parameters of the previous round.
   batch_size: 4
   eval_batch_size: 32
-  lr: 0.0001
+  lr: 0.0001                 # Water: 0.001.
+  energy_weight: 100.0
+  forces_weight: 1000.0
+  stress_weight: 0.0         # Water: 1000.0.
   enable_cueq: false
+
+final:                       # After the last label: fine-tune the foundation model on every selected configuration.
+  enabled: true
+  max_epochs: 200            # Water: 500. The weights of the best validation epoch are exported.
+  valid_fraction: 0.1        # Random hold-out from the selection when valid_xyz is null.
+  valid_xyz: null
 
 slurm:
   job_name: pcnf-qbc
-  main_time: 2-00:00:00
+  main_time: 2-00:00:00      # Includes the final fine-tuning on the main GPU.
   committee_time: 03:00:00   # Late rounds score the whole remaining pool.

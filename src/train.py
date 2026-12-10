@@ -50,6 +50,9 @@ DEFAULT_CONFIG: dict = {
     "max_epochs": 1000,
     "seed": 42,
     "limit_train_batches": 1.0,
+    # Lightning checkpoint whose CNF parameters initialize this fit (null: random initialization).
+    # The optimizer and learning-rate schedule always start afresh.
+    "init_checkpoint": None,
     # checkpointing / logging
     "checkpoint_every_n_epochs": 50,
     "print_every_n_epochs": 20,
@@ -98,6 +101,25 @@ def validate_pbc_data(atomic_datas) -> None:
     from src.model.utils import validate_pbc_data as validate
 
     validate(atomic_datas)
+
+
+ARCHITECTURE_KEYS = ("pbc", "network_type", "hidden_channels", "num_layers", "num_rbf",
+                     "cutoff", "num_elements", "prior_std")
+
+
+def initialize_from_checkpoint(model, path: Path) -> None:
+    """Copy every CNF parameter from a checkpoint with the same architecture into `model`."""
+    import torch
+
+    checkpoint = torch.load(path, map_location="cpu", weights_only=False)
+    mode = checkpoint.get("cnf_cutoff_mode", "legacy")
+    if mode != model.cutoff_mode:
+        raise ValueError(f"init_checkpoint cutoff mode {mode!r} differs from {model.cutoff_mode!r}")
+    saved = checkpoint.get("hyper_parameters", {})
+    changed = [key for key in ARCHITECTURE_KEYS if key in saved and saved[key] != model.hparams[key]]
+    if changed:
+        raise ValueError(f"init_checkpoint has a different CNF architecture: {changed}")
+    model.load_state_dict(checkpoint["state_dict"], strict=True)
 
 
 def run_training(config: dict) -> Path:
@@ -182,6 +204,9 @@ def run_training(config: dict) -> Path:
         sample_dir=sample_dir,
         data_path=data_path,
     )
+    if config.get("init_checkpoint"):
+        initialize_from_checkpoint(model, Path(config["init_checkpoint"]))
+        print(f"Initialized CNF parameters from {config['init_checkpoint']}")
 
     callbacks = [
         ModelCheckpoint(
