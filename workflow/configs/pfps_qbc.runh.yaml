@@ -1,0 +1,60 @@
+# pFPS-QBC on the runh pool (Ru55/Ru135 clusters with N and H) with pCNF-QBC's committee. Gate, batch,
+# VASP and training settings are those of the 1024-frame selection of 2026-12-06 (runh/pfps_run_bootstrap),
+# whose committee was pFPS's own, so this run does not reproduce that selection. Its VASP labels can seed
+# the new workdir before the first --submit:
+#   python workflow/utils/pfps_reuse.py --config THIS_FILE --source /home/huosongze/apps/cnf-qbc/runh/pfps_run_bootstrap
+# The element set, VASP inputs, E0 and GPU counts are fixed in workflow/utils/pfps_vasp.py.
+# Paths are absolute paths on SAI; run outputs stay in runh/, like all work on this pool. Write decimals
+# (YAML reads 1e-4 as text) and quote Slurm times.
+pool_xyz: /home/huosongze/apps/cnf-qbc/runh/all_merged.no_isolated.xyz
+pool_geometry_csv: /home/huosongze/apps/cnf-qbc/runh/pool_geometry.csv   # q_min per frame, checked against the pool
+workdir: /home/huosongze/apps/cnf-qbc/runh/pfps_run_pcnf
+output_xyz: /home/huosongze/apps/cnf-qbc/runh/pfps_run_pcnf/pfps-qbc-1024.xyz
+expected_pool_sha256: "1b3af59615ac0e067c00b18d4af5c520113c4b873caf318b78dca3abba41e532"
+qmin_threshold: 0.6           # frames with min d_ij / (r_i + r_j) below this are never selected
+covalent_radii: {H: 0.31, N: 0.71, Ru: 1.46}
+seed: 42
+initial_size: 32              # round 0: seeded random draw of eligible frames
+batch_size: 32                # frames labeled per acquisition round
+target_size: 1024             # initial_size + k * batch_size
+shortlist_size: 128           # most uncertain gated frames, ordered by anchored FPS
+max_failures_per_round: 4     # more excluded frames in one round stop the run
+uncertainty_metric: force_std_mean
+
+schedule:                     # pCNF gate fraction f(N) = f_min ** (1 - w(N))
+  kind: cosine_log
+  f_min: 0.05
+  n_on: 128
+  n_off: 512                  # from here the whole remaining pool passes the gate
+
+descriptor:                   # mean node features of the FPS gate
+  model: /home/huosongze/.mace/mace-omat-0-small.model
+  batch_size: 16
+
+mace:                         # pCNF-QBC's committee: four members, each on its own bootstrap resample; round 1
+                              # starts from the complete foundation model, later rounds from the member's last model
+  init_mode: finetune
+  foundation_model: /home/huosongze/.mace/mace-omat-0-small.model
+  seeds: [0, 1, 2, 3]
+  epochs: 10
+  batch_size: 4
+  eval_batch_size: 32
+  lr: 0.0001
+  energy_weight: 1.0
+  forces_weight: 10.0
+  stress_weight: 0.0          # no stress term, as on 2026-12-06
+  enable_cueq: false
+  e0s: {"1": -1.11669043, "7": -3.12203739, "44": -2.34084715}   # H, N, Ru; must equal pfps_vasp.E0
+
+vasp:
+  potcar_dir: /home/huosongze/apps/cnf-qbc/runh/vasp_setting   # Ru, N, H /POTCAR: those of the 2026-12-06 labels
+  workers_per_wave: 4         # at most this many 4-GPU allocations per partition and wave
+  stall_seconds: 1800         # a VASP run whose output does not change for this long is killed
+  max_transient_retries: 1    # reruns of a crashed attempt at the same settings before the frame is excluded
+  acc_sync: true              # NVCOMPILER_ACC_SYNCHRONOUS=1, as in the pCNF runner
+
+slurm:
+  job_name: pfps-qbc
+  main_time: "5-00:00:00"     # 1-GPU main allocation (4V100)
+  committee_time: "04:00:00"  # 4-GPU committee allocation per round (16V100)
+  vasp_time: "06:00:00"       # each VASP worker allocation
